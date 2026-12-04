@@ -1,4 +1,4 @@
-winTitlePrefix = 'BigKeeper_20261106a'
+winTitlePrefix = 'BigKeeper_20261117b'
 #winTitlePrefix = 'BigKeeper_20250810a - For Release'
 #This have to match the line in the launcher.bat lines, to keep launcher singleton:
 #taskkill /FI "WINDOWTITLE eq BigKeeper_*" /F
@@ -9,7 +9,7 @@ from inspect import currentframe
 def println(inContent = '-'):
     print('{} : {}'.format(currentframe().f_back.f_lineno, inContent))
 
-import subprocess, os, sys, time, pathlib, shutil
+import subprocess, os, sys, time, pathlib, shutil, re
 println('PYTHON version : {}'.format(sys.version))
 
 # path of bigKeeperTest_publish : N:\BigKeeper
@@ -186,6 +186,26 @@ rvSessionStorageRootPath = r'K:\z_RvSession'
 # RV reviews on the job drive keeps a Windows shortcut, v0005.rv.lnk, pointing back here. Same as
 # the Visual Board, nothing checks that K: is mapped.
 
+bigSyncConfigPath = r'N:\bpPipeline\bigSync\config\bigsync_config.txt'
+# BigSync's own settings. Its sites line lists every office, so an office added to BigSync shows
+# up in the Send to BigSync window with no change here.
+
+bigSyncLocationPath = r'N:\mnt\job\location.ini'
+# Which office this PC is at, the same file BigSync reads. That office is left out of the target
+# sites, since a job cannot be sent to itself.
+
+bigSyncDefaultTargetList = [['CA', 'UK'], ['UK', 'HongKong'], ['HongKong', 'UK']]
+# [this office, the target site ticked first] in the Send to BigSync window. An office that is
+# not listed starts on the first target site.
+
+bigSyncTaskPresetName = 'bigSyncTaskPreset.txt'
+# The per project preset, in the project work folder, that says which folders and files of a
+# task Send to BigSync collects. Read by bigSyncTaskPresetRead.
+bigSyncSenderBatPath = r'N:\bpPipeline\bigSync\scripts\sender.bat'
+# Opens BigSync's sender window. Send to BigSync hands it the target site, --list=<send list>
+# and --note=<job name>.
+
+
 visualBoardStorageRootPath = r'K:\z_VisualBoard'
 # Every Visual Board lives here, mirroring the project tree under its own project folder :
 # K:\z_VisualBoard\ChanFilm\lib\bldg5060s\bldg5060s.pur. The matching folder on the job drive
@@ -291,6 +311,7 @@ def standalonePaletteBuild():
     palette.setColor(QPalette.Button, themeWindowColor)
     palette.setColor(QPalette.ButtonText, themeTextColor)
     palette.setColor(QPalette.Highlight, themeHighlightColor)
+    palette.setColor(QPalette.Disabled, QPalette.WindowText, themeDisabledTextColor)
     palette.setColor(QPalette.Disabled, QPalette.Text, themeDisabledTextColor)
     palette.setColor(QPalette.Disabled, QPalette.ButtonText, themeDisabledTextColor)
     return palette
@@ -717,12 +738,15 @@ class BigMainWindow(UiPy.Ui_MainWindow, QMainWindow):
         #self.shotAction2 = QAction('RV latest Comp Output', self)
         self.shotAction3 = QAction('RV Build && Review Latest ver', self)
         self.shotAction4 = QAction('RV Review Previous ver', self)
+        self.shotAction5 = QAction('Send to BigSync', self)
         self.shotActionMenu.addAction(self.shotTaskTypeAction)
         self.shotActionMenu.addSeparator()
         self.shotActionMenu.addAction(self.shotAction1)
         #self.shotActionMenu.addAction(self.shotAction2)
         self.shotActionMenu.addAction(self.shotAction3)
         self.shotActionMenu.addAction(self.shotAction4)
+        self.shotActionMenu.addSeparator()
+        self.shotActionMenu.addAction(self.shotAction5)
         self.pushButton_shotAction.setMenu(self.shotActionMenu)
         # 'Task Type' above is only a placeholder, aboutToShow writes the row before it is seen.
         self.shotActionMenu.aboutToShow.connect(lambda : self.taskTypeMenuRefresh('typeScene'))
@@ -731,6 +755,7 @@ class BigMainWindow(UiPy.Ui_MainWindow, QMainWindow):
         #self.shotAction2.triggered.connect(self.shotAction2Action)
         self.shotAction3.triggered.connect(lambda : self.rvReviewAction('typeScene', None))
         self.shotAction4.triggered.connect(lambda : self.rvPreviousVersionShow('typeScene'))
+        self.shotAction5.triggered.connect(lambda : self.bigSyncSendAction('typeScene'))
         # Hidden, not removed : Previous ver covers it, and rvReviewAction still serves Previous ver.
         self.shotAction3.setVisible(False)
 
@@ -741,17 +766,21 @@ class BigMainWindow(UiPy.Ui_MainWindow, QMainWindow):
         self.assetAction1 = QAction('Edit Asset Task', self)
         self.assetAction3 = QAction('RV Build && Review Latest ver', self)
         self.assetAction4 = QAction('RV Review Previous ver', self)
+        self.assetAction5 = QAction('Send to BigSync', self)
         self.assetActionMenu.addAction(self.assetTaskTypeAction)
         self.assetActionMenu.addSeparator()
         self.assetActionMenu.addAction(self.assetAction1)
         self.assetActionMenu.addAction(self.assetAction3)
         self.assetActionMenu.addAction(self.assetAction4)
+        self.assetActionMenu.addSeparator()
+        self.assetActionMenu.addAction(self.assetAction5)
         self.pushButton_assetAction.setMenu(self.assetActionMenu)
         self.assetActionMenu.aboutToShow.connect(lambda : self.taskTypeMenuRefresh('typeLib'))
         self.assetTaskTypeAction.triggered.connect(lambda : self.taskTypeChangeAction('typeLib'))
         self.assetAction1.triggered.connect(lambda : self.editTaskAction('typeLib'))
         self.assetAction3.triggered.connect(lambda : self.rvReviewAction('typeLib', None))
         self.assetAction4.triggered.connect(lambda : self.rvPreviousVersionShow('typeLib'))
+        self.assetAction5.triggered.connect(lambda : self.bigSyncSendAction('typeLib'))
         self.assetAction3.setVisible(False)
 
         # set the only active tab in related software.
@@ -3510,6 +3539,645 @@ class BigMainWindow(UiPy.Ui_MainWindow, QMainWindow):
             self.assetAction3.setEnabled(rvEnabled)
             self.assetAction4.setEnabled(rvEnabled)
 
+
+    def bigSyncSiteListRead(self):
+        println('\ndef >>>>> bigSyncSiteListRead')
+
+        # The offices a job can go to, and this office, as a plain tuple. Both come from BigSync's
+        # own files, so the window offers exactly what BigSync accepts. BigSync's config starts
+        # with a byte order mark, hence utf-8-sig. Site names keep their case and are compared
+        # without it, the way BigSync compares them.
+        siteConfig = configparser.ConfigParser(interpolation=None)
+        siteConfig.read(bigSyncConfigPath, encoding='utf-8-sig')
+        siteNames = [eachSite.strip() for eachSite in siteConfig['common']['sites'].split(',') if eachSite.strip() != '']
+
+        locationConfig = configparser.ConfigParser(interpolation=None)
+        locationConfig.read(bigSyncLocationPath, encoding='utf-8-sig')
+        thisSite = locationConfig['Settings']['location'].strip()
+
+        targetSites = [eachSite for eachSite in siteNames if eachSite.lower() != thisSite.lower()]
+        self.printEcho('this site : {}   target sites : {}'.format(thisSite, targetSites))
+
+        return (targetSites, thisSite)
+
+
+    def bigSyncTaskPresetRead(self):
+        println('\ndef >>>>> bigSyncTaskPresetRead')
+
+        # The rows of the project's bigSyncTaskPreset.txt, each a plain list
+        # [task types, folder, target type, patterns, extensions], the three plural ones lists.
+        # A line is TaskType|Folder|TargetType|Pattern|extension, where TaskType, Pattern and
+        # extension take a comma separated list. Reserved words sit in <> : TargetType is <ALL>,
+        # <FILE> or <FOLDER>, and the TaskType <OTHERS> marks the rows for a Task Type the preset
+        # does not name. An <ALL> row needs no Pattern, a <FOLDER> row no extension. A line
+        # starting with # is a remark for the user. One file serves both the Shot and the Asset
+        # tab. The project selected in the comboBox is read, not currentProjWorkPath. An empty
+        # list when the project has no preset.
+        presetFullName = os.path.join(self.subDict[self.selProjPath], bigSyncTaskPresetName)
+        self.printEcho(presetFullName)
+
+        if not os.path.isfile(presetFullName):
+            return []
+
+        with open(presetFullName) as file:
+            contents = file.readlines()
+
+        def commaListSplit(inText):
+            return [eachName.strip() for eachName in inText.split(',') if eachName.strip() != '']
+
+        presetRows = []
+        for eachLine in contents:
+            eachLine = eachLine.strip()
+            if eachLine == '' or eachLine.startswith('#'):
+                continue
+
+            # Padded to five, so an <ALL> or <FOLDER> row can leave its last columns out.
+            taskTypes, folderName, targetType, patterns, extensions = (eachLine.split('|') + ['', '', '', ''])[:5]
+            extensionList = [eachExtension.lstrip('.').lower() for eachExtension in commaListSplit(extensions)]
+            presetRows.append([commaListSplit(taskTypes), folderName.strip(), targetType.strip().upper(), commaListSplit(patterns), extensionList])
+
+        self.printEcho(presetRows)
+
+        return presetRows
+
+    def bigSyncPresetInfoShow(self, inParent, inTaskType, inPresetRows, inUsedPresetRows):
+        println('\ndef >>>>> bigSyncPresetInfoShow')
+
+        # The [i] of the Send to BigSync window : the bigSyncTaskPreset.txt rows of this tab for
+        # this Task Type, its own rows then the <OTHERS> ones, as a table. The rows the Folders
+        # pick of the window does not use read grey.
+        dialog = QDialog(inParent)
+        dialog.setWindowTitle('Pre-Defined Folders')
+        dialog.resize(820, 840)
+        dialogLayout = QVBoxLayout(dialog)
+
+        headerLabel = QLabel('Task Type :  {}\n{}'.format(inTaskType, os.path.normpath(os.path.join(self.subDict[self.selProjPath], bigSyncTaskPresetName))))
+        headerLabel.setTextFormat(Qt.PlainText)
+        dialogLayout.addWidget(headerLabel)
+
+        columnNames = ['Task Type', 'Folder', 'Target Type', 'Pattern', 'Extension']
+        presetTable = QTableWidget(len(inPresetRows), len(columnNames))
+        presetTable.setHorizontalHeaderLabels(columnNames)
+        presetTable.verticalHeader().setVisible(False)
+        presetTable.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        presetTable.setSelectionMode(QAbstractItemView.NoSelection)
+
+        for rowIndex, presetRow in enumerate(inPresetRows):
+            taskTypes, folderName, targetType, patterns, extensions = presetRow
+            for columnIndex, cellText in enumerate([', '.join(taskTypes), folderName, targetType, ', '.join(patterns), ', '.join(extensions)]):
+                tableItem = QTableWidgetItem(cellText)
+                if presetRow not in inUsedPresetRows:
+                    tableItem.setFlags(tableItem.flags() & ~Qt.ItemIsEnabled)
+                presetTable.setItem(rowIndex, columnIndex, tableItem)
+
+        presetTable.resizeColumnsToContents()
+        presetTable.horizontalHeader().setStretchLastSection(True)
+        dialogLayout.addWidget(presetTable)
+
+        closeButton = QPushButton('Close')
+        closeButton.clicked.connect(dialog.accept)
+        buttonLayout = QHBoxLayout()
+        buttonLayout.addStretch()
+        buttonLayout.addWidget(closeButton)
+        dialogLayout.addLayout(buttonLayout)
+
+        dialog.exec()
+
+
+    def bigSyncSendAsk(self, inTaskLabel, inTaskPath, inTaskType, inOwnPresetRows, inOthersPresetRows, inTargetSites, inThisSite, inDefaultSite):
+        println('\ndef >>>>> bigSyncSendAsk')
+
+        # The Send to BigSync window, with the review after it. Returns a plain tuple (target site,
+        # folders text, latest versions, save mode, send items) : latest versions 0 for All, save
+        # mode 'no', 'taskFolder' or 'custom', send items the ticked full paths of the review.
+        # Cancel, Esc and the window's X return an empty send items list. The review's Back, Esc
+        # and X, and a task the preset rows find nothing in, come back to this same window with
+        # every pick as it was.
+        # The slider on top picks Pre-Defined Folders, the bigSyncTaskPreset.txt rows, or the
+        # Entire Task Folder. Under it Folders picks use Preset, the Task Type's own rows (the
+        # <OTHERS> ones for a Task Type the preset does not name), or All, its own rows and the
+        # <OTHERS> ones. All only opens when the Task Type has both. With no row at all only the
+        # Entire Task Folder is left, and [i] has nothing to show and greys out too. Its tooltip
+        # tells a project with no bigSyncTaskPreset.txt from one whose preset has no row for this
+        # Task Type. The Entire Task Folder carries every folder and version, so Folders and
+        # Versions switch to All and grey out, and so does [i]. Back on Pre-Defined Folders they
+        # return to the picks they had.
+        dialog = QDialog(self)
+        dialog.setWindowTitle('Send to BigSync')
+        dialogLayout = QVBoxLayout(dialog)
+
+        # Webdings draws its i as the circled information sign.
+        infoButton = QToolButton()
+        infoButton.setText('i')
+        infoButton.setFont(QFont('Webdings', 14))
+        infoButton.setAutoRaise(True)
+        infoButton.setToolTip('Pre-Defined Folders of this Task Type')
+        preDefinedLabel = QLabel('Pre-Defined Folders')
+        folderSlider = QSlider(Qt.Horizontal)
+        folderSlider.setRange(0, 1)
+        folderSlider.setPageStep(1)
+        folderSlider.setFixedWidth(48)
+        entireTaskLabel = QLabel('Entire Task Folder')
+
+        folderLayout = QHBoxLayout()
+        folderLayout.addWidget(infoButton)
+        folderLayout.addWidget(preDefinedLabel)
+        folderLayout.addWidget(folderSlider)
+        folderLayout.addWidget(entireTaskLabel)
+        folderLayout.addStretch()
+        dialogLayout.addLayout(folderLayout)
+        dialogLayout.addSpacing(8)
+
+        taskLabel = QLabel('Task :  {}'.format(inTaskLabel))
+        taskLabel.setTextFormat(Qt.PlainText)
+        dialogLayout.addWidget(taskLabel)
+        dialogLayout.addSpacing(8)
+
+        siteGroupBox = QGroupBox('Target site   (this site : {})'.format(inThisSite))
+        siteLayout = QVBoxLayout(siteGroupBox)
+        siteButtonGroup = QButtonGroup(dialog)
+        for eachSite in inTargetSites:
+            siteRadioButton = QRadioButton(eachSite)
+            siteRadioButton.setChecked(eachSite == inDefaultSite)
+            siteButtonGroup.addButton(siteRadioButton)
+            siteLayout.addWidget(siteRadioButton)
+        dialogLayout.addWidget(siteGroupBox)
+
+        # One widget holds each row, so the slider can grey it out as a whole. Both row names get
+        # the wider one's width, so the radio buttons of the two rows start in one column.
+        foldersNameLabel = QLabel('Folders :')
+        versionsNameLabel = QLabel('Versions :')
+        nameWidth = max(foldersNameLabel.sizeHint().width(), versionsNameLabel.sizeHint().width())
+        foldersNameLabel.setFixedWidth(nameWidth)
+        versionsNameLabel.setFixedWidth(nameWidth)
+
+        foldersWidget = QWidget()
+        foldersLayout = QHBoxLayout(foldersWidget)
+        foldersLayout.setContentsMargins(0, 0, 0, 0)
+        usePresetRadioButton = QRadioButton('use Preset')
+        usePresetRadioButton.setChecked(True)
+        allFoldersRadioButton = QRadioButton('All')
+        allFoldersRadioButton.setEnabled(inOwnPresetRows != [] and inOthersPresetRows != [])
+        foldersButtonGroup = QButtonGroup(dialog)
+        foldersButtonGroup.addButton(usePresetRadioButton)
+        foldersButtonGroup.addButton(allFoldersRadioButton)
+
+        foldersLayout.addWidget(foldersNameLabel)
+        foldersLayout.addWidget(usePresetRadioButton)
+        foldersLayout.addSpacing(16)
+        foldersLayout.addWidget(allFoldersRadioButton)
+        foldersLayout.addStretch()
+        dialogLayout.addWidget(foldersWidget)
+
+        # The spin box sits between the Latest radio button and its word, and greys out with All.
+        versionsWidget = QWidget()
+        versionsLayout = QHBoxLayout(versionsWidget)
+        versionsLayout.setContentsMargins(0, 0, 0, 0)
+        latestRadioButton = QRadioButton()
+        latestRadioButton.setChecked(True)
+        latestSpinBox = QSpinBox()
+        latestSpinBox.setRange(1, 999)
+        latestSpinBox.setValue(1)
+        allRadioButton = QRadioButton('All')
+        versionsButtonGroup = QButtonGroup(dialog)
+        versionsButtonGroup.addButton(latestRadioButton)
+        versionsButtonGroup.addButton(allRadioButton)
+        latestRadioButton.toggled.connect(latestSpinBox.setEnabled)
+
+        versionsLayout.addWidget(versionsNameLabel)
+        versionsLayout.addWidget(latestRadioButton)
+        versionsLayout.addWidget(latestSpinBox)
+        versionsLayout.addWidget(QLabel('Latest'))
+        versionsLayout.addSpacing(16)
+        versionsLayout.addWidget(allRadioButton)
+        versionsLayout.addStretch()
+        dialogLayout.addWidget(versionsWidget)
+
+        # The button group id of each radio button is its row here, which is how the checked one
+        # turns back into its save mode.
+        saveModes = [['No', 'no'], ['Task Folder', 'taskFolder'], ['Custom', 'custom']]
+        saveGroupBox = QGroupBox('Save as Send List')
+        saveLayout = QHBoxLayout(saveGroupBox)
+        saveButtonGroup = QButtonGroup(dialog)
+        for eachRow, (eachText, eachMode) in enumerate(saveModes):
+            saveRadioButton = QRadioButton(eachText)
+            saveRadioButton.setChecked(eachMode == 'no')
+            saveButtonGroup.addButton(saveRadioButton, eachRow)
+            saveLayout.addWidget(saveRadioButton)
+        dialogLayout.addWidget(saveGroupBox)
+        dialogLayout.addSpacing(8)
+
+        buttonLayout = QHBoxLayout()
+        okButton = QPushButton('OK')
+        cancelButton = QPushButton('Cancel')
+        buttonLayout.addStretch()
+        buttonLayout.addWidget(okButton)
+        buttonLayout.addWidget(cancelButton)
+        dialogLayout.addLayout(buttonLayout)
+
+        okButton.setDefault(True)
+        okButton.clicked.connect(dialog.accept)
+        cancelButton.clicked.connect(dialog.reject)
+
+        def latestCountRead():
+            if folderSlider.value() == 1 or allRadioButton.isChecked():
+                return 0
+            return latestSpinBox.value()
+
+        def folderModeRead():
+            if folderSlider.value() == 1:
+                return 'entireTask'
+            if allFoldersRadioButton.isChecked():
+                return 'all'
+            return 'usePreset'
+
+        # use Preset takes the Task Type's own rows, or the <OTHERS> ones when it has none. All
+        # and the Entire Task Folder take both.
+        def presetRowsChoose():
+            if folderModeRead() == 'usePreset' and inOwnPresetRows != []:
+                return inOwnPresetRows
+            return inOwnPresetRows + inOthersPresetRows
+
+        # The side the slider points to reads bold. Moving to the Entire Task Folder keeps the
+        # checked Folders and Versions radio buttons, then checks both All. Moving back checks the
+        # kept ones again.
+        keptRadioButtons = []
+
+        def folderModeRefresh(inValue):
+            for eachValue, eachLabel in enumerate([preDefinedLabel, entireTaskLabel]):
+                labelFont = eachLabel.font()
+                labelFont.setBold(eachValue == inValue)
+                eachLabel.setFont(labelFont)
+            if inValue == 1:
+                keptRadioButtons[:] = [foldersButtonGroup.checkedButton(), versionsButtonGroup.checkedButton()]
+                allFoldersRadioButton.setChecked(True)
+                allRadioButton.setChecked(True)
+            else:
+                for eachRadioButton in keptRadioButtons:
+                    eachRadioButton.setChecked(True)
+            foldersWidget.setEnabled(inValue == 0)
+            versionsWidget.setEnabled(inValue == 0)
+            infoButton.setEnabled(inValue == 0)
+
+        folderModeRefresh(0)
+        folderSlider.valueChanged.connect(folderModeRefresh)
+        if inOwnPresetRows + inOthersPresetRows == []:
+            folderSlider.setValue(1)
+            folderSlider.setEnabled(False)
+            preDefinedLabel.setEnabled(False)
+            infoButton.setEnabled(False)
+            if os.path.isfile(os.path.join(self.subDict[self.selProjPath], bigSyncTaskPresetName)):
+                infoButton.setToolTip('{} has no row for this Task Type'.format(bigSyncTaskPresetName))
+            else:
+                infoButton.setToolTip('This project has no {}'.format(bigSyncTaskPresetName))
+
+        infoButton.clicked.connect(lambda : self.bigSyncPresetInfoShow(dialog, inTaskType, inOwnPresetRows + inOthersPresetRows, presetRowsChoose()))
+
+        # A dialog closed by OK opens again with exec() exactly as it was left.
+        while dialog.exec() == 1:
+            targetSite = siteButtonGroup.checkedButton().text()
+            folderMode = folderModeRead()
+            latestCount = latestCountRead()
+            saveMode = saveModes[saveButtonGroup.checkedId()][1]
+            self.printEcho('target site : {}   folder mode : {}   latest versions : {}   save mode : {}'.format(targetSite, folderMode, latestCount, saveMode))
+
+            if folderMode == 'entireTask':
+                folderText = 'Entire Task Folder'
+                itemRows = [[folderText, inTaskPath, True]]
+            else:
+                if folderMode == 'usePreset':
+                    folderText = 'Pre-Defined Folders (use Preset)'
+                else:
+                    folderText = 'Pre-Defined Folders (All)'
+                itemRows = self.bigSyncItemRowsBuild(inTaskPath, latestCount, presetRowsChoose())
+                if itemRows == []:
+                    QMessageBox.information(dialog, 'message', 'Send to BigSync\n\nNothing in this task matches {} :\n\n{}'.format(bigSyncTaskPresetName, inTaskPath))
+                    continue
+
+            sendItems = self.bigSyncSendReview(inTaskLabel, inTaskPath, targetSite, itemRows)
+            if sendItems != []:
+                return (targetSite, folderText, latestCount, saveMode, sendItems)
+
+        self.printEcho('Send to BigSync cancelled')
+
+        return ('', '', 0, '', [])
+
+
+    def bigSyncTaskItemsCollect(self, inTaskPath, inLatestCount, inPresetRows):
+        println('\ndef >>>>> bigSyncTaskItemsCollect')
+
+        # Every folder and file of one task that the given preset rows pick, in row order, as full
+        # paths. The caller picks the rows. <ALL> takes the whole folder. <FILE> and <FOLDER> take
+        # the files or the folders sitting directly in it whose name matches one of the row's
+        # patterns, a <FILE> also needing one of the row's extensions (any extension when the row
+        # lists none).
+        # In a pattern, <shotname> and <assetname> are the shot or asset folder's name, each only
+        # ever handed in on its own tab. <taskname> is the task folder's own name, not its Task
+        # Type, #### is a four digit version number and * is anything. Case is ignored in names,
+        # as Windows does.
+        # inLatestCount keeps the newest that many version numbers of each row, 0 keeps them all.
+        # Every name carrying a kept number goes, so v0012 and v0012_LayerMask, or the .nk and the
+        # .ae of one version, count as one version. A name with no #### in its pattern always goes.
+        # A folder the task does not have is skipped.
+        taskPath = os.path.normpath(inTaskPath)
+        taskName = os.path.basename(taskPath)
+        shotName = os.path.basename(os.path.dirname(os.path.dirname(taskPath)))
+
+        collectedItems = []
+        for taskTypes, folderName, targetType, patterns, extensions in inPresetRows:
+            folderPath = os.path.join(taskPath, folderName)
+            if not os.path.isdir(folderPath):
+                continue
+
+            if targetType == '<ALL>':
+                if folderPath not in collectedItems:
+                    collectedItems.append(folderPath)
+                continue
+
+            if targetType not in ['<FILE>', '<FOLDER>']:
+                println('bigSyncTaskPreset.txt : unknown TargetType < {} > for folder < {} >, row skipped.'.format(targetType, folderName))
+                continue
+
+            patternRegexes = []
+            for eachPattern in patterns:
+                regexText = ''
+                for eachToken in re.split(r'(<shotname>|<assetname>|<taskname>|####|\*)', eachPattern):
+                    if eachToken in ['<shotname>', '<assetname>']:
+                        regexText += re.escape(shotName)
+                    elif eachToken == '<taskname>':
+                        regexText += re.escape(taskName)
+                    elif eachToken == '####':
+                        regexText += r'(\d{4})'
+                    elif eachToken == '*':
+                        regexText += '.*'
+                    else:
+                        regexText += re.escape(eachToken)
+                patternRegexes.append(re.compile(regexText + '$', re.IGNORECASE))
+
+            # [version number or None, full path] of every name the row matches.
+            matchedEntries = []
+            for eachName in sorted(os.listdir(folderPath)):
+                eachPath = os.path.join(folderPath, eachName)
+
+                if targetType == '<FILE>':
+                    if not os.path.isfile(eachPath):
+                        continue
+                    nameStem, nameExtension = os.path.splitext(eachName)
+                    if extensions != [] and nameExtension.lstrip('.').lower() not in extensions:
+                        continue
+                else:
+                    if not os.path.isdir(eachPath):
+                        continue
+                    nameStem = eachName
+
+                for eachRegex in patternRegexes:
+                    nameMatch = eachRegex.match(nameStem)
+                    if nameMatch:
+                        if nameMatch.groups():
+                            matchedEntries.append([int(nameMatch.group(1)), eachPath])
+                        else:
+                            matchedEntries.append([None, eachPath])
+                        break
+
+            versionNumbers = sorted(set(eachNumber for eachNumber, eachPath in matchedEntries if eachNumber is not None), reverse=True)
+            if inLatestCount > 0:
+                versionNumbers = versionNumbers[:inLatestCount]
+
+            for eachNumber, eachPath in matchedEntries:
+                if (eachNumber is None or eachNumber in versionNumbers) and eachPath not in collectedItems:
+                    collectedItems.append(eachPath)
+
+        self.printEcho(collectedItems)
+
+        return collectedItems
+
+
+    def bigSyncItemRowsBuild(self, inTaskPath, inLatestCount, inPresetRows):
+        println('\ndef >>>>> bigSyncItemRowsBuild')
+
+        # [from, full path, ticked] rows for the review. Each preset row is collected on its own,
+        # so the review can say which row picked an item, written as in the preset. An item two
+        # rows pick shows once, under the first. The task's top folders those rows do not name
+        # follow, unticked : ticking one sends that folder whole. Windows ignores case, so the name
+        # check does too. An empty list when the task has nothing at all to list.
+        itemRows = []
+        for eachRow in inPresetRows:
+            for eachPath in self.bigSyncTaskItemsCollect(inTaskPath, inLatestCount, [eachRow]):
+                if eachPath not in [eachItem[1] for eachItem in itemRows]:
+                    itemRows.append(['|'.join([','.join(eachRow[0]), eachRow[1], eachRow[2]]), eachPath, True])
+
+        presetFolderNames = [os.path.normcase(eachRow[1]) for eachRow in inPresetRows]
+        for eachName in sorted(os.listdir(inTaskPath), key=str.lower):
+            eachPath = os.path.join(inTaskPath, eachName)
+            if os.path.isdir(eachPath) and os.path.normcase(eachName) not in presetFolderNames:
+                itemRows.append(['Not in preset', eachPath, False])
+
+        return itemRows
+
+
+    def bigSyncSendReview(self, inTaskLabel, inTaskPath, inTargetSite, inItemRows):
+        println('\ndef >>>>> bigSyncSendReview')
+
+        # The last look before BigSync opens : every item that can go, with where it came from and
+        # whether it starts ticked. Tick or untick any of them, Add Files... and Add Folder... for
+        # anything else, which start ticked. Returns the ticked full paths in list order, or an
+        # empty list for Back, Esc and the window's X, which go back to the Send to BigSync window.
+        # OK stays disabled while nothing is ticked, so an empty list always means Back.
+        # inItemRows holds [from, full path, ticked] rows. A path inside the task shows relative to
+        # it, with the full path in its tooltip.
+        dialog = QDialog(self)
+        dialog.setWindowTitle('Send to BigSync - Review')
+        dialog.resize(900, 480)
+        dialogLayout = QVBoxLayout(dialog)
+
+        headerLabel = QLabel('Task :  {}\nTo :  {}'.format(inTaskLabel, inTargetSite))
+        headerLabel.setTextFormat(Qt.PlainText)
+        dialogLayout.addWidget(headerLabel)
+
+        itemTree = QTreeWidget()
+        itemTree.setHeaderLabels(['Item', 'Kind', 'From'])
+        itemTree.setRootIsDecorated(False)
+        dialogLayout.addWidget(itemTree)
+
+        addFilesButton = QPushButton('Add Files...')
+        addFolderButton = QPushButton('Add Folder...')
+        countLabel = QLabel()
+        addLayout = QHBoxLayout()
+        addLayout.addWidget(addFilesButton)
+        addLayout.addWidget(addFolderButton)
+        addLayout.addStretch()
+        addLayout.addWidget(countLabel)
+        dialogLayout.addLayout(addLayout)
+        dialogLayout.addSpacing(8)
+
+        buttonLayout = QHBoxLayout()
+        okButton = QPushButton('OK')
+        backButton = QPushButton('Back')
+        buttonLayout.addStretch()
+        buttonLayout.addWidget(okButton)
+        buttonLayout.addWidget(backButton)
+        dialogLayout.addLayout(buttonLayout)
+
+        okButton.setDefault(True)
+        okButton.clicked.connect(dialog.accept)
+        backButton.clicked.connect(dialog.reject)
+
+        def treeItemsRead():
+            return [itemTree.topLevelItem(eachIndex) for eachIndex in range(itemTree.topLevelItemCount())]
+
+        def tickedPathsRead():
+            return [treeItem.data(0, Qt.UserRole) for treeItem in treeItemsRead() if treeItem.checkState(0) == Qt.Checked]
+
+        def countRefresh():
+            tickedCount = len(tickedPathsRead())
+            countLabel.setText('{} of {} items ticked'.format(tickedCount, itemTree.topLevelItemCount()))
+            okButton.setEnabled(tickedCount > 0)
+
+        # A path already listed is not added twice. Windows ignores case, so the check does too.
+        def itemAdd(inFrom, inFullPath, inTicked):
+            if os.path.normcase(inFullPath) in [os.path.normcase(treeItem.data(0, Qt.UserRole)) for treeItem in treeItemsRead()]:
+                return
+            if os.path.normcase(inFullPath).startswith(os.path.normcase(os.path.join(inTaskPath, ''))):
+                itemText = os.path.relpath(inFullPath, inTaskPath)
+            else:
+                itemText = inFullPath
+            if os.path.isdir(inFullPath):
+                kindText = 'Folder'
+            else:
+                kindText = 'File'
+            treeItem = QTreeWidgetItem([itemText, kindText, inFrom])
+            treeItem.setData(0, Qt.UserRole, inFullPath)
+            treeItem.setToolTip(0, inFullPath)
+            if inTicked:
+                treeItem.setCheckState(0, Qt.Checked)
+            else:
+                treeItem.setCheckState(0, Qt.Unchecked)
+            itemTree.addTopLevelItem(treeItem)
+
+        # QFileDialog.getOpenFileNames returns (file names, selected filter), the second always
+        # filled. getExistingDirectory returns one string, empty on Cancel.
+        def filesAdd():
+            fullNames, selectedFilter = QFileDialog.getOpenFileNames(dialog, 'Add Files', inTaskPath)
+            for eachFullName in fullNames:
+                itemAdd('Added', os.path.normpath(eachFullName), True)
+            itemTree.resizeColumnToContents(0)
+            countRefresh()
+
+        def folderAdd():
+            folderPath = QFileDialog.getExistingDirectory(dialog, 'Add Folder', inTaskPath)
+            if folderPath != '':
+                itemAdd('Added', os.path.normpath(folderPath), True)
+            itemTree.resizeColumnToContents(0)
+            countRefresh()
+
+        for eachFrom, eachFullPath, eachTicked in inItemRows:
+            itemAdd(eachFrom, eachFullPath, eachTicked)
+        for eachColumn in range(itemTree.columnCount()):
+            itemTree.resizeColumnToContents(eachColumn)
+        countRefresh()
+
+        itemTree.itemChanged.connect(lambda treeItem, column : countRefresh())
+        addFilesButton.clicked.connect(filesAdd)
+        addFolderButton.clicked.connect(folderAdd)
+
+        if dialog.exec() != 1:
+            self.printEcho('Send to BigSync review : back')
+            return []
+
+        sendItems = tickedPathsRead()
+        self.printEcho(sendItems)
+
+        return sendItems
+
+
+    def bigSyncSendAction(self, inType):
+        println('\ndef >>>>> bigSyncSendAction')
+
+        # Send to BigSync for one task. The Send to BigSync window asks the target site,
+        # Pre-Defined Folders or the Entire Task Folder, which preset rows, how many latest
+        # versions and where to keep the send list, then shows the items for a last check. Writes
+        # the ticked ones one full path per line, under a few # remark lines BigSync skips. Then
+        # BigSync's sender window opens with the list loaded and the job name filled in, for the
+        # user to check and Send. Open on both tabs for every task : a Task Type with no row in
+        # bigSyncTaskPreset.txt can still send its Entire Task Folder.
+        for eachPath in [bigSyncConfigPath, bigSyncLocationPath, bigSyncSenderBatPath]:
+            if not os.path.isfile(eachPath):
+                QMessageBox.warning(self, 'Ooops!', 'Send to BigSync\n\nBigSync file not found :\n\n{}'.format(eachPath))
+                return
+
+        taskLocationPath = os.path.normpath(self.taskLocationPathRead(inType))
+        taskType = self.taskTypeRead(taskLocationPath)
+        shotPath = os.path.dirname(os.path.dirname(taskLocationPath))
+        taskLabel = os.path.join(os.path.basename(os.path.dirname(shotPath)), os.path.basename(shotPath), os.path.basename(taskLocationPath))
+        taskText = '{}   (Task Type : {})'.format(taskLabel, taskType)
+
+        # One preset serves both tabs : a row whose pattern names the other tab's shot or asset
+        # belongs to that tab. A row naming neither, written the same in both tabs' blocks, counts
+        # once. Of this tab's rows, the Task Type's own and the <OTHERS> ones.
+        if inType == 'typeScene':
+            otherTabToken = '<assetname>'
+        else:
+            otherTabToken = '<shotname>'
+        tabPresetRows = []
+        for eachRow in self.bigSyncTaskPresetRead():
+            if not any(otherTabToken in eachPattern for eachPattern in eachRow[3]) and eachRow not in tabPresetRows:
+                tabPresetRows.append(eachRow)
+        ownPresetRows = [eachRow for eachRow in tabPresetRows if taskType in eachRow[0]]
+        othersPresetRows = [eachRow for eachRow in tabPresetRows if '<OTHERS>' in eachRow[0]]
+
+        targetSites, thisSite = self.bigSyncSiteListRead()
+
+        defaultSite = targetSites[0]
+        for eachSite, eachTarget in bigSyncDefaultTargetList:
+            if eachSite.lower() == thisSite.lower() and eachTarget in targetSites:
+                defaultSite = eachTarget
+
+        targetSite, folderText, latestCount, saveMode, sendItems = self.bigSyncSendAsk(taskText, taskLocationPath, taskType, ownPresetRows, othersPresetRows, targetSites, thisSite, defaultSite)
+        if sendItems == []:
+            return
+
+        # No keeps the list in this PC's temp folder, only for BigSync to read. Task Folder keeps it
+        # at the top of the task folder. Custom asks where, starting in the task folder.
+        sendListName = 'bigSyncSendList_{}.txt'.format(time.strftime('%Y%m%d_%H%M%S'))
+        if saveMode == 'taskFolder':
+            sendListFullName = os.path.join(taskLocationPath, sendListName)
+        elif saveMode == 'custom':
+            sendListFullName, selectedFilter = QFileDialog.getSaveFileName(self, 'Save Send List', os.path.join(taskLocationPath, sendListName), 'Text Files (*.txt)')
+            if sendListFullName == '':
+                return
+            sendListFullName = os.path.normpath(sendListFullName)
+        else:
+            temporaryFolderPath = os.path.join(os.environ['TEMP'], 'bigKeeper')
+            os.makedirs(temporaryFolderPath, exist_ok=True)
+            sendListFullName = os.path.join(temporaryFolderPath, sendListName)
+
+        if latestCount == 0:
+            latestText = 'All'
+        else:
+            latestText = str(latestCount)
+
+        listLines = ['# BigKeeper send list',
+                     '# Project   : {}'.format(self.selProj),
+                     '# Task      : {}'.format(taskText),
+                     '# Target    : {}   (from {})'.format(targetSite, thisSite),
+                     '# Folders   : {}'.format(folderText),
+                     '# Latest    : {}'.format(latestText),
+                     '# Items     : {}'.format(len(sendItems)),
+                     '# Created   : {}'.format(time.strftime('%Y-%m-%d %H:%M:%S'))] + sendItems
+
+        # Text mode writes CRLF, like every other list file here. UTF-8 keeps any path intact.
+        with open(sendListFullName, 'w', encoding='utf-8') as file:
+            file.write('\n'.join(listLines) + '\n')
+        self.printEcho(sendListFullName)
+
+        # The site and the job name go on the command line and the list holds only paths, so a
+        # kept list can be sent again to any site. One command string with every argument quoted
+        # keeps a path with spaces, & or % intact through cmd. CREATE_NO_WINDOW gives sender.bat
+        # a hidden console of its own, so its chcp never touches BigKeeper's console.
+        jobName = '{}_{}'.format(os.path.basename(shotPath), os.path.basename(taskLocationPath))
+        launchCommand = '"{}" "{}" "--list={}" "--note={}"'.format(bigSyncSenderBatPath, targetSite, sendListFullName, jobName)
+        println(launchCommand)
+        subprocess.Popen(launchCommand, creationflags=subprocess.CREATE_NO_WINDOW)
 
     def taskTypeChangeAction(self, inType):
         println('\ndef >>>>> taskTypeChangeAction')
